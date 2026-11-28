@@ -266,6 +266,23 @@ hardware run that rule made perif send the Y frame eight times; the write had
 taken effect the first time. perif now sends a write frame exactly once,
 waits for a ready status, and relies on reading the block back.
 
+### Verification of the write
+
+**[hw]** After `perif mouse dpi set 1600` on 2026-11-28:
+
+- perif read both tables back with 1600 in the fourth stage, in the same run
+  and in a separate `perif mouse dpi get`.
+- The user confirmed the cursor moved faster.
+- The vendor software, opened afterwards, showed 1600 on the fourth stage and
+  saved `"currentValue": 1600` for it in its profile file, so it read the new
+  value from the mouse.
+
+The user then selected the first stage. perif read `0x0898` byte 0 as `0`,
+and the vendor profile saved `"currentIndex": 0`. That confirms byte 0 of
+`0x0898` is the zero-based active stage.
+
+Not tested: whether the written value survives a power cycle of the mouse.
+
 ## Status report `0xBB`
 
 **[obs]** Observed while idle: `bb b0 81 20 03 01 64`.
