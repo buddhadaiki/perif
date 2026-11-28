@@ -1,15 +1,15 @@
 # Rapoo VT3 Pro Max: configuration protocol
 
-Status: **draft**. Everything below comes from static analysis of the vendor
-software and from reading descriptors. Nothing has been sent to the mouse yet,
-so no command is confirmed on this hardware. Each statement is tagged with
-where it came from:
+Status: **reading the DPI works on real hardware; nothing has been written
+yet.** Each statement is tagged with where it came from:
 
 - **[desc]** read from the device's HID report descriptors with
   `cargo run -p perif-core --example hid_probe -- 24ae 1244`.
 - **[obs]** input report observed from the device without sending anything.
 - **[bin]** found in the vendor binary, `RapooGameDev.exe` 1.6.29 (32-bit,
   image base `0x400000`); addresses are virtual addresses in that build.
+- **[hw]** measured on the VT3 Pro Max through its dongle on 2026-11-28 with
+  `PERIF_TRACE=1 perif mouse dpi get`.
 - **[3p]** stated by a third-party project and not independently checked here.
 
 ## Device
@@ -110,9 +110,33 @@ There is no checksum and no handshake in this code path.
 answer, counted after the report ID: bytes 0..3 are status and header, the
 payload starts at byte 4.
 
-**[3p]** mousectl and OpenMouse both report that the link drops frames, and
-that an answer with status `0x01` can be the stale answer to the previous
-command. This has not been measured here.
+**[hw]** `HidD_GetInputReport` returns the answer **without** the report ID:
+the status byte is the first byte of the buffer, and the block starts at byte
+4. A captured exchange:
+
+```
+send  ba a5 a4 04 98 08 00 00 00 ... 00
+busy  02 00 00 00 00 00 00 00 00 ... 00
+recv  01 00 00 00 03 00 01 02 00 ... 00
+```
+
+Bytes 1..3 of the answer were `00 00 00` in every answer seen. They do not
+echo the command, the length or the address, so an answer cannot be matched to
+its request by content.
+
+**[hw]** Until the dongle has processed a new frame, GET_REPORT(Input) keeps
+returning the previous answer with status `0x01`. The busy state (`0x02`) is
+short: polling every 4 ms, it was missed in 3 of 30 exchanges, where the fresh
+answer simply replaced the old one. perif therefore accepts a ready answer if
+busy was seen after the send **or** the report differs from the one held
+before the send, and resends otherwise.
+
+**[hw]** In 10 consecutive runs (30 exchanges) no frame was lost and every
+block read back identical.
+
+**[3p]** mousectl and OpenMouse report frame loss of up to 40 % and
+occasional stale answers on the VT3 PRO and VT9 Pro. That was not reproduced
+here, but the retry logic stays.
 
 ## Settings memory
 
@@ -125,17 +149,36 @@ Settings are read and written as blocks of an EEPROM-like address space.
 | `0x0898` | 4 | Active DPI stage in byte 0 | **[bin]** `0x01177FE0` rejects a stage greater than 7, reads the block (length 4), and builds a write frame (`A5`, length 4) with byte 0 replaced by the requested stage and bytes 1..3 copied from what it read |
 
 **[3p]** Layout of the DPI tables per mousectl and OpenMouse: seven
-little-endian `u16` DPI values, then a stage-count byte at offset 14. They read
-16 bytes; the vendor binary reads 24. The meaning of bytes 15..23 is unknown.
+little-endian `u16` DPI values, then a stage-count byte at offset 14.
+
+**[hw]** Blocks read from the mouse:
+
+| Address | Bytes |
+|---|---|
+| `0x0888` | `20 03 20 03 20 03 20 03 40 06 80 0c 20 03 06 00 03 00 01 02 50 ff 00 ff` |
+| `0x0898` | `03 00 01 02` |
+| `0x08C8` | `20 03 20 03 20 03 20 03 40 06 80 0c 20 03 06 00 55 00 00 00 ff ff ff ff` |
+
+Decoded: stages 800, 800, 800, 800, 1600, 3200, 800; byte 14 is `06`; active
+stage index 3, so the current DPI is 800. The seven values match the `dpiValue`
+list in the vendor software's saved profile for this mouse, which confirms the
+table layout. The saved profile's `currentIndex` is 1, not 3; the profile file
+was last written on 2026-11-08 and is not updated when the DPI button on the
+mouse is pressed, so this is not treated as a contradiction, but the meaning
+of the active-stage byte is only confirmed by the third-party sources so far.
+
+A 24-byte read is simply the 16-byte table followed by the next 8 bytes of
+memory: bytes 16..19 of the `0x0888` block are the `0x0898` block. The meaning
+of byte 15 and of the bytes at `0x089C` and `0x08D8` is unknown.
 
 **[3p]** Other blocks documented by those projects and not yet checked against
 the binary here: `0x0880` polling rate, `0x0884` lift-off and motion sync,
 `0x08C0` debounce, sleep and correction flags, `0x08C4` sensor angle.
 
-### Frames perif will send to read the DPI
+### Frames perif sends to read the DPI
 
-Derived only from the **[bin]** items above. Full 32-byte output report: the
-report ID, then the 31 data bytes.
+Derived only from the **[bin]** items above, and confirmed to be answered
+**[hw]**. Full 32-byte output report: the report ID, then the 31 data bytes.
 
 | Purpose | Bytes |
 |---|---|
@@ -169,7 +212,8 @@ The meaning of bytes 1..4 is unknown.
 - The fallback exchange routine at `0x01128D60`.
 - How the vendor software writes the DPI tables (not yet analysed), and which
   DPI values it accepts for this model.
-- Bytes 15..23 of the DPI blocks, bytes 1..3 of the active-stage block.
+- Byte 15 of the DPI tables, bytes 1..3 of the active-stage block, and what
+  byte 14 of the tables means on this model.
 - Whether settings persist across a power cycle without a separate commit
   command. One third-party project mentions a commit command `0xA1`; nothing in
   the code analysed so far uses it.

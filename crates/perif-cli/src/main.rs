@@ -4,11 +4,15 @@ use std::process::ExitCode;
 
 use perif_core::devices::{self, identify};
 use perif_core::hid::{HidApiEnumerator, HidEnumerator, HidInterface};
+use perif_core::rapoo_vt3pro_max::{self, Vt3ProMax};
 
 const USAGE: &str = "\
 Usage:
   perif list          Show recognised peripherals and their HID interfaces
   perif list --all    Show every HID interface on the system
+  perif mouse dpi get Show the DPI stages of the Rapoo VT3 Pro Max
+
+Set PERIF_TRACE=1 to print every report exchanged with a device.
 ";
 
 fn main() -> ExitCode {
@@ -18,6 +22,7 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["list"] => list(false),
         ["list", "--all"] => list(true),
+        ["mouse", "dpi", "get"] => mouse_dpi_get(),
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -101,4 +106,54 @@ fn print_table(rows: &[(&str, HidInterface)]) {
             i.usage,
         );
     }
+}
+
+fn mouse_dpi_get() -> Result<(), Box<dyn std::error::Error>> {
+    let enumerator = HidApiEnumerator::new()?;
+    let interface = rapoo_vt3pro_max::find_config_interface(&enumerator)?
+        .ok_or("Rapoo VT3 Pro Max dongle (24AE:1244) not found")?;
+    let transport = open_transport(&interface)?;
+
+    let trace = |label: &str, bytes: &[u8]| {
+        let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("{label:>5} {}", hex.join(" "));
+    };
+    let mut mouse = Vt3ProMax::new(&transport);
+    if std::env::var_os("PERIF_TRACE").is_some() {
+        mouse = mouse.with_trace(&trace);
+    }
+
+    let dpi = mouse.read_dpi()?;
+    match dpi.current() {
+        Some((x, y)) if x == y => println!("Current DPI: {x}"),
+        Some((x, y)) => println!("Current DPI: {x} (X) / {y} (Y)"),
+        None => println!("Current DPI: unknown (active stage {})", dpi.active_stage),
+    }
+    for (i, (x, y)) in dpi.x.stages.iter().zip(&dpi.y.stages).enumerate() {
+        let marker = if i == usize::from(dpi.active_stage) {
+            "  <- active"
+        } else {
+            ""
+        };
+        if x == y {
+            println!("  stage {}: {x}{marker}", i + 1);
+        } else {
+            println!("  stage {}: {x} (X) / {y} (Y){marker}", i + 1);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_transport(
+    interface: &HidInterface,
+) -> Result<perif_core::hid_windows::WindowsHidDevice, perif_core::hid::HidError> {
+    perif_core::hid_windows::WindowsHidDevice::open(&interface.path)
+}
+
+#[cfg(not(windows))]
+fn open_transport(
+    _interface: &HidInterface,
+) -> Result<std::convert::Infallible, Box<dyn std::error::Error>> {
+    Err("device communication is only implemented on Windows for now".into())
 }

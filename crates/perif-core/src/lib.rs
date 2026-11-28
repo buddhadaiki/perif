@@ -6,3 +6,6 @@
 
 pub mod devices;
 pub mod hid;
+#[cfg(windows)]
+pub mod hid_windows;
+pub mod rapoo_vt3pro_max;

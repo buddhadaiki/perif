@@ -21,7 +21,11 @@ Windows is the only tested platform for now.
 ```
 cargo build
 cargo run -p perif-cli -- list
+cargo run -p perif-cli -- mouse dpi get
 ```
+
+`mouse dpi get` reads the DPI stages of a Rapoo VT3 Pro Max through its 2.4G
+dongle. Set `PERIF_TRACE=1` to see every report exchanged.
 
 ## Safety
 

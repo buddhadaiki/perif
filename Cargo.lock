@@ -55,6 +55,7 @@ name = "perif-core"
 version = "0.0.0"
 dependencies = [
  "hidapi",
+ "windows-sys",
 ]
 
 [[package]]
