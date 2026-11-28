@@ -1,7 +1,6 @@
 # Rapoo VT3 Pro Max: configuration protocol
 
-Status: **reading the DPI works on real hardware; nothing has been written
-yet.** Each statement is tagged with where it came from:
+Status: **reading and writing the DPI work on real hardware.** Each statement is tagged with where it came from:
 
 - **[desc]** read from the device's HID report descriptors with
   `cargo run -p perif-core --example hid_probe -- 24ae 1244`.
@@ -169,7 +168,7 @@ of the active-stage byte is only confirmed by the third-party sources so far.
 
 A 24-byte read is simply the 16-byte table followed by the next 8 bytes of
 memory: bytes 16..19 of the `0x0888` block are the `0x0898` block. The meaning
-of byte 15 and of the bytes at `0x089C` and `0x08D8` is unknown.
+of the bytes at `0x089C` and `0x08D8` is unknown.
 
 **[3p]** Other blocks documented by those projects and not yet checked against
 the binary here: `0x0880` polling rate, `0x0884` lift-off and motion sync,
@@ -185,6 +184,87 @@ Derived only from the **[bin]** items above, and confirmed to be answered
 | Read active stage | `BA A5 A4 04 98 08 00 00` + 24 x `00` |
 | Read DPI X table | `BA A5 A4 18 88 08 00 00` + 24 x `00` |
 | Read DPI Y table | `BA A5 A4 18 C8 08 00 00` + 24 x `00` |
+
+## Writing the DPI
+
+**[hw]** Writing works: the frames below changed the DPI of the mouse.
+
+### How the vendor software writes
+
+**[bin]** Virtual slot 72 of the wireless class (`0x0117D1D0`) writes the DPI
+tables. For the X table it builds one frame with the builder `0x011825D0`:
+command `A5`, length `0x10`, address `0x0888`, and 16 data bytes:
+
+| Data offset | Content |
+|---:|---|
+| 0..13 | Seven little-endian `u16` DPI values, unscaled. Enabled stages come first, in order; disabled stages are appended after them. |
+| 14 | `6 - number of disabled stages`, i.e. the index of the last enabled stage |
+| 15 | `0` |
+
+If the current stage index is greater than byte 14, it then selects a stage
+through slot 43 (below). It calls slot 82 (`0x011287E0`, which just returns
+true) and sends the frame through slot 83. It then repeats the same with the
+Y values at `0x08C8`. With `openDPIXY` off, which is the layout default for
+this model, X and Y hold the same values.
+
+**[bin]** Slot 83 (`0x01129200`) is the write counterpart of the read exchange
+described under Transport: same mutex, same `HidD_SetOutputReport`, 50 ms
+sleep, and up to three `HidD_GetInputReport` attempts waiting for status
+`0x01`. There is no checksum, no unlock and no commit frame around it.
+
+**[bin]** Slot 43 (`0x01177FE0`) selects the active stage: it rejects an index
+above 7, reads the 4 bytes at `0x0898`, and writes them back (`A5`, length 4)
+with byte 0 replaced by the stage index.
+
+**[bin]** Slot 44 (`0x01178220`) is an older table writer that divides each
+value by 50. The tables read from this mouse hold unscaled values (`20 03` =
+800), so that path does not apply to this model and perif does not use it.
+
+**[3p]** mousectl writes the same two 16-byte blocks with unscaled values on
+the VT3 PRO.
+
+### Values the vendor software offers
+
+**[bin]** The layout JSON for `VT3PRO MAX HSDM` embedded in the executable's
+Qt resources has, under `dpi`: `"number": 7, "minValue": 10, "maxValue":
+45000, "stepValue": 10, "secMinValue": 10050, "stepValueSec": 50`. So: 10 to
+10050 in steps of 10, then up to 45000 in steps of 50. perif refuses anything
+else.
+
+### What `perif mouse dpi set <dpi>` sends
+
+It reads both tables and the active stage, replaces the active stage's value
+in both tables, writes X then Y exactly as slot 72 does, and reads everything
+back. Byte 14 is written back as read, byte 15 as `0`. The stage order, the
+number of enabled stages and the active stage are not changed, so slot 43 is
+never needed.
+
+For 1600 DPI with the tables shown above (active stage index 3):
+
+| Purpose | Bytes |
+|---|---|
+| Write DPI X table | `BA A5 A5 10 88 08 00 00 20 03 20 03 20 03 40 06 40 06 80 0C 20 03 06 00` + 8 x `00` |
+| Write DPI Y table | `BA A5 A5 10 C8 08 00 00 20 03 20 03 20 03 40 06 40 06 80 0C 20 03 06 00` + 8 x `00` |
+
+**[hw]** Captured on 2026-11-28 (`PERIF_TRACE=1 perif mouse dpi set 1600`):
+
+```
+send  ba a5 a5 10 88 08 00 00 20 03 20 03 20 03 40 06 40 06 80 0c 20 03 06 00 00 ... 00
+recv  01 00 00 00 00 ... 00
+send  ba a5 a5 10 c8 08 00 00 20 03 20 03 20 03 40 06 40 06 80 0c 20 03 06 00 00 ... 00
+recv  01 00 00 00 00 ... 00
+```
+
+Both tables then read back as `20 03 20 03 20 03 40 06 40 06 80 0c 20 03 06
+00`, and the active-stage block was untouched.
+
+**[hw]** The answer to a write is status `0x01` followed by zeros, available
+at the first poll (4 ms) with no busy state in between. Two consecutive
+writes therefore produce identical answers, and the rule perif uses for reads
+(busy seen, or report changed) cannot confirm the second one. In the first
+hardware run that rule made perif send the Y frame eight times; the write had
+taken effect the first time. perif now sends a write frame exactly once,
+waits for a ready status, and relies on reading the block back.
 
 ## Status report `0xBB`
 
@@ -209,11 +289,9 @@ The meaning of bytes 1..4 is unknown.
 
 ## Unknown
 
-- The fallback exchange routine at `0x01128D60`.
-- How the vendor software writes the DPI tables (not yet analysed), and which
-  DPI values it accepts for this model.
-- Byte 15 of the DPI tables, bytes 1..3 of the active-stage block, and what
-  byte 14 of the tables means on this model.
+- The fallback exchange routines at `0x01128D60` (read) and `0x01128C40`
+  (write).
+- Bytes 1..3 of the active-stage block.
 - Whether settings persist across a power cycle without a separate commit
   command. One third-party project mentions a commit command `0xA1`; nothing in
   the code analysed so far uses it.

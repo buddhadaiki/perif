@@ -4,13 +4,15 @@ use std::process::ExitCode;
 
 use perif_core::devices::{self, identify};
 use perif_core::hid::{HidApiEnumerator, HidEnumerator, HidInterface};
-use perif_core::rapoo_vt3pro_max::{self, Vt3ProMax};
+use perif_core::rapoo_vt3pro_max::{self, DpiSettings, Vt3ProMax};
 
 const USAGE: &str = "\
 Usage:
   perif list          Show recognised peripherals and their HID interfaces
   perif list --all    Show every HID interface on the system
   perif mouse dpi get Show the DPI stages of the Rapoo VT3 Pro Max
+  perif mouse dpi set <dpi>
+                      Set the DPI of the active stage of the Rapoo VT3 Pro Max
 
 Set PERIF_TRACE=1 to print every report exchanged with a device.
 ";
@@ -22,7 +24,17 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["list"] => list(false),
         ["list", "--all"] => list(true),
-        ["mouse", "dpi", "get"] => mouse_dpi_get(),
+        ["mouse", "dpi", "get"] => with_mouse(|mouse| {
+            print_dpi(&mouse.read_dpi()?);
+            Ok(())
+        }),
+        ["mouse", "dpi", "set", value] => match value.parse::<u16>() {
+            Ok(dpi) => with_mouse(|mouse| {
+                print_dpi(&mouse.set_dpi(dpi)?);
+                Ok(())
+            }),
+            Err(_) => Err(format!("`{value}` is not a DPI value").into()),
+        },
         _ => {
             eprint!("{USAGE}");
             return ExitCode::from(2);
@@ -108,7 +120,9 @@ fn print_table(rows: &[(&str, HidInterface)]) {
     }
 }
 
-fn mouse_dpi_get() -> Result<(), Box<dyn std::error::Error>> {
+fn with_mouse(
+    run: impl FnOnce(&Vt3ProMax) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let enumerator = HidApiEnumerator::new()?;
     let interface = rapoo_vt3pro_max::find_config_interface(&enumerator)?
         .ok_or("Rapoo VT3 Pro Max dongle (24AE:1244) not found")?;
@@ -122,8 +136,10 @@ fn mouse_dpi_get() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("PERIF_TRACE").is_some() {
         mouse = mouse.with_trace(&trace);
     }
+    run(&mouse)
+}
 
-    let dpi = mouse.read_dpi()?;
+fn print_dpi(dpi: &DpiSettings) {
     match dpi.current() {
         Some((x, y)) if x == y => println!("Current DPI: {x}"),
         Some((x, y)) => println!("Current DPI: {x} (X) / {y} (Y)"),
@@ -141,7 +157,6 @@ fn mouse_dpi_get() -> Result<(), Box<dyn std::error::Error>> {
             println!("  stage {}: {x} (X) / {y} (Y){marker}", i + 1);
         }
     }
-    Ok(())
 }
 
 #[cfg(windows)]

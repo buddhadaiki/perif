@@ -23,6 +23,7 @@ pub const REPORT_LEN: usize = 32;
 /// First frame byte when talking through the dongle.
 const CONNECTION_DONGLE: u8 = 0xA5;
 const CMD_READ: u8 = 0xA4;
+const CMD_WRITE: u8 = 0xA5;
 
 const STATUS_READY: u8 = 0x01;
 /// Offset of the block within the answer data (after the report ID).
@@ -34,6 +35,10 @@ const ADDR_DPI_Y: u32 = 0x08C8;
 /// Block lengths the vendor software uses for these addresses.
 const DPI_TABLE_LEN: u8 = 0x18;
 const DPI_ACTIVE_LEN: u8 = 4;
+/// Length of the DPI table the vendor software writes back.
+const DPI_TABLE_WRITE_LEN: usize = 0x10;
+/// Most data bytes that fit in one frame after its 7-byte header.
+const MAX_WRITE_LEN: usize = REPORT_LEN - 8;
 
 pub const DPI_STAGES: usize = 7;
 
@@ -44,6 +49,13 @@ pub enum RapooError {
     NoAnswer,
     /// An answer arrived but could not be interpreted.
     Malformed(&'static str),
+    /// The value is not one the vendor software offers for this mouse.
+    InvalidDpi(u16),
+    /// The tables read back after a write do not hold what was written.
+    VerifyFailed {
+        expected: u16,
+        read_back: DpiSettings,
+    },
 }
 
 impl fmt::Display for RapooError {
@@ -55,6 +67,21 @@ impl fmt::Display for RapooError {
                 "the mouse did not answer (it may be asleep: move it and try again)"
             ),
             RapooError::Malformed(what) => write!(f, "unexpected answer from the mouse: {what}"),
+            RapooError::InvalidDpi(dpi) => write!(
+                f,
+                "{dpi} is not a DPI the vendor software offers \
+                 (10 to 10050 in steps of 10, then up to 45000 in steps of 50)"
+            ),
+            RapooError::VerifyFailed {
+                expected,
+                read_back,
+            } => write!(
+                f,
+                "wrote {expected} DPI but the mouse reports X {:?} / Y {:?}, active stage {}",
+                read_back.x.stages,
+                read_back.y.stages,
+                u16::from(read_back.active_stage) + 1
+            ),
         }
     }
 }
@@ -88,6 +115,31 @@ pub fn encode_read(address: u32, len: u8) -> [u8; REPORT_LEN] {
     report[3] = len;
     report[4..8].copy_from_slice(&address.to_le_bytes());
     report
+}
+
+/// Builds the output report that writes `data` at `address`.
+///
+/// Panics if `data` does not fit in one frame.
+pub fn encode_write(address: u32, data: &[u8]) -> [u8; REPORT_LEN] {
+    assert!(data.len() <= MAX_WRITE_LEN, "block does not fit in a frame");
+    let mut report = [0u8; REPORT_LEN];
+    report[0] = REPORT_ID;
+    report[1] = CONNECTION_DONGLE;
+    report[2] = CMD_WRITE;
+    report[3] = data.len() as u8;
+    report[4..8].copy_from_slice(&address.to_le_bytes());
+    report[8..8 + data.len()].copy_from_slice(data);
+    report
+}
+
+/// Whether the vendor software offers this DPI for the VT3 Pro Max: 10 to
+/// 10050 in steps of 10, then up to 45000 in steps of 50.
+pub fn is_valid_dpi(dpi: u16) -> bool {
+    match dpi {
+        10..=10050 => dpi.is_multiple_of(10),
+        10051..=45000 => dpi.is_multiple_of(50),
+        _ => false,
+    }
 }
 
 /// An input report from the command channel with its report ID removed.
@@ -143,6 +195,17 @@ impl DpiTable {
             stages,
             stage_count_raw: block[DPI_STAGES * 2],
         })
+    }
+
+    /// The 16-byte block the vendor software writes: the stages, byte 14,
+    /// and a zero.
+    pub fn encode(&self) -> [u8; DPI_TABLE_WRITE_LEN] {
+        let mut block = [0u8; DPI_TABLE_WRITE_LEN];
+        for (bytes, stage) in block.as_chunks_mut::<2>().0.iter_mut().zip(self.stages) {
+            *bytes = stage.to_le_bytes();
+        }
+        block[DPI_STAGES * 2] = self.stage_count_raw;
+        block
     }
 }
 
@@ -229,6 +292,63 @@ impl<'a> Vt3ProMax<'a> {
         })
     }
 
+    /// Sets the DPI of the active stage on both axes and reads it back.
+    ///
+    /// Only the active stage's value changes: the tables are read, that one
+    /// value is replaced, and the tables are written the way the vendor
+    /// software writes them (X first, then Y).
+    pub fn set_dpi(&self, dpi: u16) -> Result<DpiSettings, RapooError> {
+        if !is_valid_dpi(dpi) {
+            return Err(RapooError::InvalidDpi(dpi));
+        }
+        let mut wanted = self.read_dpi()?;
+        let stage = usize::from(wanted.active_stage);
+        if stage >= DPI_STAGES || wanted.active_stage > wanted.x.stage_count_raw {
+            return Err(RapooError::Malformed(
+                "active stage is outside the enabled stages",
+            ));
+        }
+        wanted.x.stages[stage] = dpi;
+        wanted.y.stages[stage] = dpi;
+
+        self.write_block(ADDR_DPI_X, &wanted.x.encode())?;
+        self.write_block(ADDR_DPI_Y, &wanted.y.encode())?;
+
+        let read_back = self.read_dpi()?;
+        if read_back != wanted {
+            return Err(RapooError::VerifyFailed {
+                expected: dpi,
+                read_back,
+            });
+        }
+        Ok(read_back)
+    }
+
+    /// Writes one block, sending the frame exactly once.
+    ///
+    /// The acknowledgement of a write is a bare "ready" status with no busy
+    /// state before it, so it cannot be told apart from the acknowledgement
+    /// of the previous write. It is only waited for, not trusted: the caller
+    /// must read the block back.
+    fn write_block(&self, address: u32, data: &[u8]) -> Result<(), RapooError> {
+        let frame = encode_write(address, data);
+        (self.sleep)(self.pacing.gap);
+        self.emit("send", &frame);
+        self.transport.send_output_report(&frame)?;
+        for _ in 0..self.pacing.polls_per_send {
+            (self.sleep)(self.pacing.poll);
+            let report = self.poll()?;
+            let ready = Answer::parse(&report)
+                .ok_or(RapooError::Malformed("input report is too short"))?
+                .is_ready();
+            if ready {
+                self.emit("recv", &report);
+                return Ok(());
+            }
+        }
+        Err(RapooError::NoAnswer)
+    }
+
     fn read_block(&self, address: u32, len: u8) -> Result<Vec<u8>, RapooError> {
         let answer = self.exchange(&encode_read(address, len))?;
         Answer::parse(&answer)
@@ -310,6 +430,22 @@ mod tests {
                                00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
     const RECV_DPI_Y: &str = "01 00 00 00 20 03 20 03 20 03 20 03 40 06 80 0c \
                               20 03 06 00 55 00 00 00 ff ff ff ff 00 00 00 00";
+
+    // Write frames as the vendor software builds them (RapooGameDev 1.6.29,
+    // 0x0117D1D0 through the frame builder 0x011825D0), for 1600 DPI on the
+    // fourth stage of the tables above. Sent to the same mouse on 2026-11-28
+    // with `PERIF_TRACE=1 perif mouse dpi set 1600`; the acknowledgement and
+    // the tables read back afterwards are from that capture.
+    const SEND_WRITE_DPI_X: &str = "ba a5 a5 10 88 08 00 00 20 03 20 03 20 03 40 06 \
+                                    40 06 80 0c 20 03 06 00 00 00 00 00 00 00 00 00";
+    const SEND_WRITE_DPI_Y: &str = "ba a5 a5 10 c8 08 00 00 20 03 20 03 20 03 40 06 \
+                                    40 06 80 0c 20 03 06 00 00 00 00 00 00 00 00 00";
+    const RECV_ACK: &str = "01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                            00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    const RECV_DPI_X_1600: &str = "01 00 00 00 20 03 20 03 20 03 40 06 40 06 80 0c \
+                                   20 03 06 00 03 00 01 02 50 ff 00 ff 00 00 00 00";
+    const RECV_DPI_Y_1600: &str = "01 00 00 00 20 03 20 03 20 03 40 06 40 06 80 0c \
+                                   20 03 06 00 55 00 00 00 ff ff ff ff 00 00 00 00";
 
     fn bytes(hex: &str) -> [u8; REPORT_LEN] {
         let v: Vec<u8> = hex
@@ -456,5 +592,118 @@ mod tests {
         let transport = ScriptedTransport::new(&[RECV_BUSY]);
         let result = mouse(&transport).read_block(ADDR_DPI_ACTIVE, 4);
         assert!(matches!(result, Err(RapooError::NoAnswer)));
+    }
+
+    #[test]
+    fn encodes_the_write_frames_found_in_the_vendor_software() {
+        let table = DpiTable {
+            stages: [800, 800, 800, 1600, 1600, 3200, 800],
+            stage_count_raw: 6,
+        };
+        assert_eq!(
+            encode_write(0x0888, &table.encode()),
+            bytes(SEND_WRITE_DPI_X)
+        );
+        assert_eq!(
+            encode_write(0x08C8, &table.encode()),
+            bytes(SEND_WRITE_DPI_Y)
+        );
+    }
+
+    #[test]
+    fn a_table_encodes_back_to_the_bytes_it_was_read_from() {
+        let report = bytes(RECV_DPI_X);
+        let block = Answer::parse(&report).unwrap().block(16).unwrap();
+        assert_eq!(DpiTable::parse(block).unwrap().encode(), block);
+    }
+
+    #[test]
+    fn only_dpi_values_the_vendor_software_offers_are_valid() {
+        for dpi in [10, 800, 1600, 10040, 10050, 10100, 30000, 45000] {
+            assert!(is_valid_dpi(dpi), "{dpi}");
+        }
+        for dpi in [0, 5, 805, 10060, 10075, 45050, 65535] {
+            assert!(!is_valid_dpi(dpi), "{dpi}");
+        }
+    }
+
+    const SET_1600_UNTIL_WRITTEN: [&str; 11] = [
+        // read X, active stage, Y
+        RECV_DPI_Y,
+        RECV_BUSY,
+        RECV_DPI_X,
+        RECV_DPI_X,
+        RECV_ACTIVE,
+        RECV_ACTIVE,
+        RECV_BUSY,
+        RECV_DPI_Y,
+        // write X, write Y: acknowledged at once, with no busy state
+        RECV_ACK,
+        RECV_ACK,
+        // first poll of the read-back
+        RECV_ACK,
+    ];
+
+    #[test]
+    fn sets_the_dpi_of_the_active_stage_and_reads_it_back() {
+        let mut script = SET_1600_UNTIL_WRITTEN.to_vec();
+        script.extend([
+            RECV_DPI_X_1600,
+            RECV_DPI_X_1600,
+            RECV_ACTIVE,
+            RECV_ACTIVE,
+            RECV_DPI_Y_1600,
+        ]);
+        let transport = ScriptedTransport::new(&script);
+
+        let dpi = mouse(&transport).set_dpi(1600).unwrap();
+
+        assert_eq!(dpi.current(), Some((1600, 1600)));
+        assert_eq!(dpi.x.stages, [800, 800, 800, 1600, 1600, 3200, 800]);
+        assert_eq!(dpi.y.stages, dpi.x.stages);
+        let sent = transport.sent.borrow();
+        assert_eq!(sent.len(), 8);
+        assert_eq!(
+            sent[3..5],
+            [bytes(SEND_WRITE_DPI_X), bytes(SEND_WRITE_DPI_Y)]
+        );
+    }
+
+    #[test]
+    fn an_invalid_dpi_sends_nothing() {
+        let transport = ScriptedTransport::new(&[RECV_ACTIVE]);
+        let result = mouse(&transport).set_dpi(805);
+        assert!(matches!(result, Err(RapooError::InvalidDpi(805))));
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_write_that_does_not_stick_is_reported() {
+        // The mouse acknowledges but the tables still hold the old values.
+        let mut script = SET_1600_UNTIL_WRITTEN.to_vec();
+        script.extend([RECV_DPI_X, RECV_DPI_X, RECV_ACTIVE, RECV_ACTIVE, RECV_DPI_Y]);
+        let transport = ScriptedTransport::new(&script);
+        let result = mouse(&transport).set_dpi(1600);
+        assert!(matches!(
+            result,
+            Err(RapooError::VerifyFailed { expected: 1600, .. })
+        ));
+    }
+
+    #[test]
+    fn a_write_frame_is_sent_once_even_if_the_acknowledgement_looks_stale() {
+        // As captured: the second write is acknowledged with the very report
+        // that acknowledged the first one.
+        let transport = ScriptedTransport::new(&[RECV_ACK]);
+        mouse(&transport).write_block(ADDR_DPI_Y, &[0; 16]).unwrap();
+        assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_write_that_is_never_acknowledged_is_not_resent() {
+        let transport = ScriptedTransport::new(&[RECV_BUSY]);
+        let result = mouse(&transport).write_block(ADDR_DPI_Y, &[0; 16]);
+        assert!(matches!(result, Err(RapooError::NoAnswer)));
+        assert_eq!(transport.sent.borrow().len(), 1);
     }
 }
