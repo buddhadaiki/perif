@@ -538,6 +538,10 @@ mod tests {
     const SEND_READ_REPORT_RATE: &str = "ba a5 a4 04 80 08 00 00 00 00 00 00 00 00 00 00 \
                                          00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
 
+    // Captured from the mouse on 2026-12-10, vendor profile set to 4000 Hz.
+    const RECV_REPORT_RATE: &str = "01 00 00 00 82 00 84 ff 00 00 00 00 00 00 00 00 \
+                                    00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+
     fn bytes(hex: &str) -> [u8; REPORT_LEN] {
         let v: Vec<u8> = hex
             .split_whitespace()
@@ -981,6 +985,17 @@ mod tests {
             encode_read(ADDR_REPORT_RATE, REPORT_RATE_LEN),
             bytes(SEND_READ_REPORT_RATE)
         );
+    }
+
+    #[test]
+    fn reads_the_report_rate_from_the_captured_exchange() {
+        // A stale answer is waiting before the send; busy, then the block.
+        let transport = ScriptedTransport::new(&[RECV_ACTIVE, RECV_BUSY, RECV_REPORT_RATE]);
+        let rate = mouse(&transport).read_report_rate().unwrap();
+        assert_eq!(rate.block, [0x82, 0x00, 0x84, 0xff]);
+        assert_eq!(rate.code(), 0x82);
+        assert_eq!(rate.hz(), Some(4000));
+        assert_eq!(*transport.sent.borrow(), vec![bytes(SEND_READ_REPORT_RATE)]);
     }
 
     #[test]

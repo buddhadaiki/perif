@@ -304,8 +304,8 @@ Not tested: whether the written value survives a power cycle of the mouse.
 
 ## Report (polling) rate
 
-Status: read frame implemented (`perif mouse rate get`); nothing here has
-been checked on hardware yet, and nothing is written.
+Status: read implemented (`perif mouse rate get`) and checked on hardware.
+perif does not write the rate.
 
 **[bin]** The rate lives in the 4-byte block at `0x0880` (`b0 b1 b2 b3`):
 
@@ -344,7 +344,7 @@ milliseconds, with bit 7 in units of 125 microseconds (an inference).
 
 **[bin]** When a profile is applied (`0x010B6A90`), the vendor software
 writes `b1` from the profile's `support8k` flag (slot 71) before it writes
-the rate. Whether rates above 1000 Hz need `b1 = 1` is unknown.
+the rate.
 
 **[bin]** Other device classes decode this block differently (`0x01175960`,
 `0x011786E0`, not in this class's vtable), so the roles of `b0`..`b2` above
@@ -352,6 +352,29 @@ must not be assumed for other Rapoo models.
 
 Frame perif sends to read the rate, the one the setter itself sends first:
 `BA A5 A4 04 80 08 00 00` + 24 x `00`.
+
+**[hw]** Read from the mouse on 2026-12-10, through the dongle, with the
+vendor software closed:
+
+```
+send  ba a5 a4 04 80 08 00 00 00 ...
+recv  02 00 00 00 00 ...                  (busy)
+recv  01 00 00 00 82 00 84 ff 00 ...      (block 82 00 84 ff)
+```
+
+The saved vendor profile has `"reportDongle": {"index": 2}`,
+`"report": {"index": 0}` and `"support8k": false`. So:
+
+- `b0 = 0x82` with index 2 confirms that row of the table, and with it that
+  the index the profile stores is the one the getter and setter use. The
+  mouse was running at 4000 Hz with `b1 = 0`, so that rate does not need the
+  "8K state" flag. 8000 Hz was not observed.
+- `b2 = 0x84` does not match the profile's wired index 0 (`0x01`). The
+  mouse has not been used on the cable in this work, so what `b2` holds while
+  on the dongle is unexplained.
+- `b3 = 0xFF`.
+
+The other six rows of the table are still static analysis only.
 
 ## Status report `0xBB`
 
@@ -378,8 +401,9 @@ The meaning of bytes 1..4 is unknown.
 
 ## Unknown
 
-- The contents of `0x0880` on this mouse, whether rates above 1000 Hz need
-  the "8K state" flag, and what the firmware does with a rate code of `0`.
+- Whether 8000 Hz needs the "8K state" flag, why `b2` of `0x0880` differs
+  from the profile's wired rate, and what the firmware does with a rate code
+  of `0`.
 - The byte flag at `this+9` that aborts every exchange when set.
 - Which PID the mouse uses on the cable.
 - Bytes 1..3 of the active-stage block.
