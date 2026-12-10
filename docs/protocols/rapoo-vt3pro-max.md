@@ -8,7 +8,7 @@ Status: **reading and writing the DPI work on real hardware.** Each statement is
 - **[bin]** found in the vendor binary, `RapooGameDev.exe` 1.6.29 (32-bit,
   image base `0x400000`); addresses are virtual addresses in that build.
 - **[hw]** measured on the VT3 Pro Max through its dongle on 2026-11-28 with
-  `PERIF_TRACE=1 perif mouse dpi get`.
+  `PERIF_TRACE=1 perif mouse dpi get` and `perif mouse dpi set`.
 - **[3p]** stated by a third-party project and not independently checked here.
 
 ## Device
@@ -17,7 +17,8 @@ Status: **reading and writing the DPI work on real hardware.** Each statement is
 |---|---|
 | Model | Rapoo VT3 Pro Max, named `VT3PRO MAX HSDM` by the vendor software |
 | 2.4G dongle | `24AE:1244`, USB serial string `DONGLE_RTL_B-CUT_20240408` |
-| Wired | presumably `24AE:1215` (PID stored in the vendor profile); not checked |
+| Wired | not checked. The vendor's saved profile for this mouse stores PID `0x1215`; the default profile embedded in the executable stores `0x4415`. Which one the cabled mouse enumerates as is unknown. |
+| Lighting | none: the embedded layout has `"hasLight": false` **[bin]** |
 | Vendor software | RapooGameDev 1.6.29 (Qt 5) |
 | Vendor driver class | `FDeviceVT3PROMaxHSDM_Wireless_BCut` (dongle), `FDeviceVT3PROMaxHSDM_BCut` (wired) **[bin]** |
 
@@ -73,8 +74,23 @@ the wireless class):
 4. Up to three times: fetch the answer with `HidD_GetInputReport`, report ID
    `0xBA` (`0x01182B30` -> `0x00FC69A0` -> `0x00FBCA40`), and look at the first
    byte after the report ID. Sleep 50 ms after each attempt.
-5. If none of the three attempts returned status `0x01`, a fallback routine at
-   `0x01128D60` runs. It has not been analysed.
+5. If the send failed or none of the three attempts returned status `0x01`,
+   a fallback routine runs once (`0x01128D60` for reads, `0x01128C40` for
+   writes): sleep 100 ms, send the **same frame** again through the same
+   wrapper, sleep 50 ms, and poll up to three more times. It sends nothing
+   else: no other report ID, no other handle, no reset or reconnect. So the
+   vendor software itself may send a write frame twice.
+
+**[bin]** For writes (slot 83, `0x01129200`) success means only that the
+first byte of a fetched input report is `0x01`. The rest of the answer is
+discarded: no echo, no checksum, no read-back. Both handles (output at
+`dev+0x60`, input at `dev+0x64`) are opened from the same device path.
+
+**[bin]** The length given to `HidD_SetOutputReport` is not the caller's 32
+or 33 but a 16-bit field of the device object (`dev+0x1E`), which by its
+position is the `OutputReportByteLength` from `HidP_GetCaps`; that
+identification is an inference. With the 32-byte report length of the
+descriptor, the wire report is the ID plus the first 31 frame bytes.
 
 The answer is **not** delivered as an interrupt input report; it must be
 requested with GET_REPORT(Input).
@@ -163,8 +179,8 @@ stage index 3, so the current DPI is 800. The seven values match the `dpiValue`
 list in the vendor software's saved profile for this mouse, which confirms the
 table layout. The saved profile's `currentIndex` is 1, not 3; the profile file
 was last written on 2026-11-08 and is not updated when the DPI button on the
-mouse is pressed, so this is not treated as a contradiction, but the meaning
-of the active-stage byte is only confirmed by the third-party sources so far.
+mouse is pressed, so this is not a contradiction. The meaning of the active-stage byte was
+later confirmed on hardware, see "Verification of the write".
 
 A 24-byte read is simply the 16-byte table followed by the next 8 bytes of
 memory: bytes 16..19 of the `0x0888` block are the `0x0898` block. The meaning
@@ -264,7 +280,10 @@ writes therefore produce identical answers, and the rule perif uses for reads
 (busy seen, or report changed) cannot confirm the second one. In the first
 hardware run that rule made perif send the Y frame eight times; the write had
 taken effect the first time. perif now sends a write frame exactly once,
-waits for a ready status, and relies on reading the block back.
+waits for a ready status, and relies on reading the block back. If the
+tables read back do not hold the new value (a lost frame would otherwise
+leave X and Y different), it writes both tables again, up to three times in
+total, before reporting failure.
 
 ### Verification of the write
 
@@ -283,6 +302,57 @@ and the vendor profile saved `"currentIndex": 0`. That confirms byte 0 of
 
 Not tested: whether the written value survives a power cycle of the mouse.
 
+## Report (polling) rate
+
+Status: read frame implemented (`perif mouse rate get`); nothing here has
+been checked on hardware yet, and nothing is written.
+
+**[bin]** The rate lives in the 4-byte block at `0x0880` (`b0 b1 b2 b3`):
+
+| Byte | Role in the dongle class |
+|---|---|
+| `b0` | Rate code |
+| `b1` | "8K state" flag, `1` or `0`; read by slot 40 (`0x01126B00`), written by slot 71 (`0x011284B0`) |
+| `b2` | Rate code when the connection byte is `0xFF` (wired class); preserved by the dongle class |
+| `b3` | Never interpreted |
+
+**[bin]** Getter, slot 17 (`0x01126190`): reads `0x18` bytes at `0x0880`
+(`A4`), takes `b0` and maps it through the tables at `0x01126384` /
+`0x01126364` to an index. Setter, slot 45 (`0x01126BF0`): reads the 4 bytes
+(`A4`, length 4, helper `0x01182530`), returns without writing if that read
+fails, then writes them back (`A5`, length 4, address `0x0880`) with only
+`b0` replaced, through slot 83. It calls nothing else: no commit, no other
+address. Both take or return an index, not Hz:
+
+| Index | Code (`b0`) | Rate |
+|---:|---|---|
+| 0 | `0x01` | 1000 Hz |
+| 1 | `0x84` | 2000 Hz |
+| 2 | `0x82` | 4000 Hz |
+| 3 | `0x81` | 8000 Hz |
+| 4 | `0x08` | 125 Hz |
+| 5 | `0x04` | 250 Hz |
+| 6 | `0x02` | 500 Hz |
+
+The index-to-code column is the jump table at `0x01126EF4` and its inverse
+in the getter. The index-to-Hz column comes from the compiled QML, where each
+rate button calls `selectReport` with a constant (unit at file offset
+`0x2F30790`); that the UI index reaches slot 45 unchanged was not traced end
+to end, so the Hz column is strongly supported but not proven. It is
+consistent with reading the code as an interval: without bit 7 in
+milliseconds, with bit 7 in units of 125 microseconds (an inference).
+
+**[bin]** When a profile is applied (`0x010B6A90`), the vendor software
+writes `b1` from the profile's `support8k` flag (slot 71) before it writes
+the rate. Whether rates above 1000 Hz need `b1 = 1` is unknown.
+
+**[bin]** Other device classes decode this block differently (`0x01175960`,
+`0x011786E0`, not in this class's vtable), so the roles of `b0`..`b2` above
+must not be assumed for other Rapoo models.
+
+Frame perif sends to read the rate, the one the setter itself sends first:
+`BA A5 A4 04 80 08 00 00` + 24 x `00`.
+
 ## Status report `0xBB`
 
 **[obs]** Observed while idle: `bb b0 81 20 03 01 64`.
@@ -296,8 +366,10 @@ The meaning of bytes 1..4 is unknown.
 
 - **[3p]** OpenMouse reports that reading **feature report `0x2B`** on the
   `0xFF0B:0x0104` collection of a VT9 Pro disconnects the mouse until it is
-  re-plugged. perif does not open that collection for anything other than
-  reading its descriptor.
+  re-plugged. The `perif` command never opens that collection. The
+  `hid_probe` example opens every collection of the device to print its
+  descriptor and, when given a listen time, also waits for interrupt input
+  reports on each; it never requests a feature report.
 - **[bin]** The vendor package ships `RTKHIDKit.dll` (Realtek), whose exports
   include pairing, factory reset and firmware update (`RTKBTCtrlFactoryReset`,
   `RTKCFUAddImage`, ...), plus `FirmwareExe.exe` and `Qt_FwUpdates.dll`. Which
@@ -306,8 +378,10 @@ The meaning of bytes 1..4 is unknown.
 
 ## Unknown
 
-- The fallback exchange routines at `0x01128D60` (read) and `0x01128C40`
-  (write).
+- The contents of `0x0880` on this mouse, whether rates above 1000 Hz need
+  the "8K state" flag, and what the firmware does with a rate code of `0`.
+- The byte flag at `this+9` that aborts every exchange when set.
+- Which PID the mouse uses on the cable.
 - Bytes 1..3 of the active-stage block.
 - Whether settings persist across a power cycle without a separate commit
   command. One third-party project mentions a commit command `0xA1`; nothing in

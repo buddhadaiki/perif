@@ -50,8 +50,12 @@ pub trait HidTransport {
     /// Sends an output report. `report[0]` is the report ID.
     fn send_output_report(&self, report: &[u8]) -> Result<(), HidError>;
 
-    /// Requests an input report. `buf[0]` must hold the report ID on entry and
-    /// still holds it on return; the report data follows.
+    /// Requests an input report. `buf[0]` must hold the report ID on entry.
+    ///
+    /// What `buf` holds on return depends on the device: most put the report
+    /// ID back in `buf[0]`, but some answer the control transfer without it,
+    /// so the data starts at `buf[0]`. Device backends must handle the layout
+    /// their device uses.
     fn get_input_report(&self, buf: &mut [u8]) -> Result<(), HidError>;
 }
 

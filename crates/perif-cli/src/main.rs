@@ -11,6 +11,8 @@ Usage:
   perif list          Show recognised peripherals and their HID interfaces
   perif list --all    Show every HID interface on the system
   perif mouse dpi get Show the DPI stages of the Rapoo VT3 Pro Max
+  perif mouse rate get
+                      Show the report (polling) rate of the Rapoo VT3 Pro Max
   perif mouse dpi set <dpi>
                       Set the DPI of the active stage of the Rapoo VT3 Pro Max
 
@@ -26,6 +28,16 @@ fn main() -> ExitCode {
         ["list", "--all"] => list(true),
         ["mouse", "dpi", "get"] => with_mouse(|mouse| {
             print_dpi(&mouse.read_dpi()?);
+            Ok(())
+        }),
+        ["mouse", "rate", "get"] => with_mouse(|mouse| {
+            let rate = mouse.read_report_rate()?;
+            let block: Vec<String> = rate.block.iter().map(|b| format!("{b:02x}")).collect();
+            match rate.hz() {
+                Some(hz) => println!("Report rate: {hz} Hz"),
+                None => println!("Report rate: unknown (code {:#04x})", rate.code()),
+            }
+            println!("  block 0x0880: {}", block.join(" "));
             Ok(())
         }),
         ["mouse", "dpi", "set", value] => match value.parse::<u16>() {
@@ -133,7 +145,7 @@ fn with_mouse(
         eprintln!("{label:>5} {}", hex.join(" "));
     };
     let mut mouse = Vt3ProMax::new(&transport);
-    if std::env::var_os("PERIF_TRACE").is_some() {
+    if std::env::var_os("PERIF_TRACE").is_some_and(|v| !v.is_empty() && v != "0") {
         mouse = mouse.with_trace(&trace);
     }
     run(&mouse)

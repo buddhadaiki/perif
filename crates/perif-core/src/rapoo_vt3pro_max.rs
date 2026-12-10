@@ -25,7 +25,10 @@ const CONNECTION_DONGLE: u8 = 0xA5;
 const CMD_READ: u8 = 0xA4;
 const CMD_WRITE: u8 = 0xA5;
 
+/// Status byte of an answer, as classified by the vendor software.
+const STATUS_NONE: u8 = 0x00;
 const STATUS_READY: u8 = 0x01;
+const STATUS_BUSY: u8 = 0x02;
 /// Offset of the block within the answer data (after the report ID).
 const ANSWER_PAYLOAD_OFFSET: usize = 4;
 
@@ -35,6 +38,10 @@ const ADDR_DPI_Y: u32 = 0x08C8;
 /// Block lengths the vendor software uses for these addresses.
 const DPI_TABLE_LEN: u8 = 0x18;
 const DPI_ACTIVE_LEN: u8 = 4;
+const ADDR_REPORT_RATE: u32 = 0x0880;
+const REPORT_RATE_LEN: u8 = 4;
+/// How many times `set_dpi` writes the tables before giving up.
+const WRITE_ATTEMPTS: u32 = 3;
 /// Length of the DPI table the vendor software writes back.
 const DPI_TABLE_WRITE_LEN: usize = 0x10;
 /// Most data bytes that fit in one frame after its 7-byte header.
@@ -166,6 +173,15 @@ impl<'a> Answer<'a> {
         self.data[0] == STATUS_READY
     }
 
+    /// The status byte: nothing yet, ready or busy. Other values are not
+    /// known to the vendor software and are rejected.
+    fn status(&self) -> Result<u8, RapooError> {
+        match self.data[0] {
+            s @ (STATUS_NONE | STATUS_READY | STATUS_BUSY) => Ok(s),
+            _ => Err(RapooError::Malformed("unknown status byte")),
+        }
+    }
+
     /// The first `len` bytes of the returned block.
     pub fn block(&self, len: usize) -> Option<&'a [u8]> {
         self.data
@@ -177,8 +193,9 @@ impl<'a> Answer<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DpiTable {
     pub stages: [u16; DPI_STAGES],
-    /// Byte 14 of the block. Third-party documentation describes it as the
-    /// number of enabled stages minus one; kept raw until verified.
+    /// Byte 14 of the block: the index of the last enabled stage. The vendor
+    /// software writes `6 - number of disabled stages` here, and `set_dpi`
+    /// refuses to touch a stage beyond it.
     pub stage_count_raw: u8,
 }
 
@@ -222,6 +239,33 @@ impl DpiSettings {
     pub fn current(&self) -> Option<(u16, u16)> {
         let i = usize::from(self.active_stage);
         Some((*self.x.stages.get(i)?, *self.y.stages.get(i)?))
+    }
+}
+
+/// The 4-byte block that holds the report (polling) rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportRate {
+    pub block: [u8; REPORT_RATE_LEN as usize],
+}
+
+impl ReportRate {
+    /// The rate code. Through the dongle it is byte 0 of the block.
+    pub fn code(&self) -> u8 {
+        self.block[0]
+    }
+
+    /// The rate in Hz, for the codes the vendor software knows.
+    pub fn hz(&self) -> Option<u16> {
+        Some(match self.code() {
+            0x08 => 125,
+            0x04 => 250,
+            0x02 => 500,
+            0x01 => 1000,
+            0x84 => 2000,
+            0x82 => 4000,
+            0x81 => 8000,
+            _ => return None,
+        })
     }
 }
 
@@ -292,18 +336,34 @@ impl<'a> Vt3ProMax<'a> {
         })
     }
 
+    /// Reads the report (polling) rate block.
+    pub fn read_report_rate(&self) -> Result<ReportRate, RapooError> {
+        let block = self.read_block(ADDR_REPORT_RATE, REPORT_RATE_LEN)?;
+        Ok(ReportRate {
+            block: block
+                .try_into()
+                .map_err(|_| RapooError::Malformed("report rate block has the wrong length"))?,
+        })
+    }
+
     /// Sets the DPI of the active stage on both axes and reads it back.
     ///
     /// Only the active stage's value changes: the tables are read, that one
     /// value is replaced, and the tables are written the way the vendor
     /// software writes them (X first, then Y).
+    ///
+    /// A write frame can be lost on the radio link without any sign, which
+    /// would leave the two tables different. So the tables are read back, and
+    /// written again if they do not hold the new value. The vendor software
+    /// also sends a write frame again when it sees no acknowledgement.
     pub fn set_dpi(&self, dpi: u16) -> Result<DpiSettings, RapooError> {
         if !is_valid_dpi(dpi) {
             return Err(RapooError::InvalidDpi(dpi));
         }
         let mut wanted = self.read_dpi()?;
         let stage = usize::from(wanted.active_stage);
-        if stage >= DPI_STAGES || wanted.active_stage > wanted.x.stage_count_raw {
+        let last_enabled = wanted.x.stage_count_raw.min(wanted.y.stage_count_raw);
+        if stage >= DPI_STAGES || wanted.active_stage > last_enabled {
             return Err(RapooError::Malformed(
                 "active stage is outside the enabled stages",
             ));
@@ -311,17 +371,22 @@ impl<'a> Vt3ProMax<'a> {
         wanted.x.stages[stage] = dpi;
         wanted.y.stages[stage] = dpi;
 
-        self.write_block(ADDR_DPI_X, &wanted.x.encode())?;
-        self.write_block(ADDR_DPI_Y, &wanted.y.encode())?;
+        let mut read_back = wanted;
+        for _ in 0..WRITE_ATTEMPTS {
+            self.write_block(ADDR_DPI_X, &wanted.x.encode())?;
+            self.write_block(ADDR_DPI_Y, &wanted.y.encode())?;
 
-        let read_back = self.read_dpi()?;
-        if read_back != wanted {
-            return Err(RapooError::VerifyFailed {
-                expected: dpi,
-                read_back,
-            });
+            // The active stage is not compared: the DPI button on the mouse
+            // may change it at any time, and it is reported as read.
+            read_back = self.read_dpi()?;
+            if read_back.x == wanted.x && read_back.y == wanted.y {
+                return Ok(read_back);
+            }
         }
-        Ok(read_back)
+        Err(RapooError::VerifyFailed {
+            expected: dpi,
+            read_back,
+        })
     }
 
     /// Writes one block, sending the frame exactly once.
@@ -337,11 +402,8 @@ impl<'a> Vt3ProMax<'a> {
         self.transport.send_output_report(&frame)?;
         for _ in 0..self.pacing.polls_per_send {
             (self.sleep)(self.pacing.poll);
-            let report = self.poll()?;
-            let ready = Answer::parse(&report)
-                .ok_or(RapooError::Malformed("input report is too short"))?
-                .is_ready();
-            if ready {
+            let (report, status) = self.poll()?;
+            if status == STATUS_READY {
                 self.emit("recv", &report);
                 return Ok(());
             }
@@ -361,30 +423,30 @@ impl<'a> Vt3ProMax<'a> {
     ///
     /// The dongle keeps returning the previous answer until it has processed
     /// the new frame, and a frame can be lost on the radio link. A "ready"
-    /// answer is therefore only trusted if the status was seen leaving "ready"
+    /// answer is therefore only trusted if the status was seen going "busy"
     /// after the send, or if the report differs from the one held before the
     /// send. Otherwise the frame is sent again, so only idempotent frames may
-    /// be passed.
+    /// be passed. Nothing is sent while the channel is still busy with an
+    /// earlier frame, so that its answer is not taken for this one.
     fn exchange(&self, frame: &[u8; REPORT_LEN]) -> Result<[u8; REPORT_LEN], RapooError> {
         for _ in 0..self.pacing.sends {
             (self.sleep)(self.pacing.gap);
-            let before = self.poll()?;
+            let Some(before) = self.poll_until_idle()? else {
+                continue;
+            };
             self.emit("send", frame);
             self.transport.send_output_report(frame)?;
 
             let mut seen_busy = false;
             for _ in 0..self.pacing.polls_per_send {
                 (self.sleep)(self.pacing.poll);
-                let report = self.poll()?;
-                let ready = Answer::parse(&report)
-                    .ok_or(RapooError::Malformed("input report is too short"))?
-                    .is_ready();
+                let (report, status) = self.poll()?;
 
-                if ready && (seen_busy || report != before) {
+                if status == STATUS_READY && (seen_busy || report != before) {
                     self.emit("recv", &report);
                     return Ok(report);
                 }
-                if !ready && !seen_busy {
+                if status == STATUS_BUSY && !seen_busy {
                     self.emit("busy", &report);
                     seen_busy = true;
                 }
@@ -394,11 +456,28 @@ impl<'a> Vt3ProMax<'a> {
         Err(RapooError::NoAnswer)
     }
 
-    fn poll(&self) -> Result<[u8; REPORT_LEN], RapooError> {
+    /// Polls until the channel is not busy and returns the report it holds,
+    /// or `None` if it stayed busy.
+    fn poll_until_idle(&self) -> Result<Option<[u8; REPORT_LEN]>, RapooError> {
+        for _ in 0..self.pacing.polls_per_send {
+            let (report, status) = self.poll()?;
+            if status != STATUS_BUSY {
+                return Ok(Some(report));
+            }
+            (self.sleep)(self.pacing.poll);
+        }
+        Ok(None)
+    }
+
+    /// Fetches the current input report and its status byte.
+    fn poll(&self) -> Result<([u8; REPORT_LEN], u8), RapooError> {
         let mut report = [0u8; REPORT_LEN];
         report[0] = REPORT_ID;
         self.transport.get_input_report(&mut report)?;
-        Ok(report)
+        let status = Answer::parse(&report)
+            .ok_or(RapooError::Malformed("input report is too short"))?
+            .status()?;
+        Ok((report, status))
     }
 
     fn emit(&self, label: &str, bytes: &[u8]) {
@@ -446,6 +525,18 @@ mod tests {
                                    20 03 06 00 03 00 01 02 50 ff 00 ff 00 00 00 00";
     const RECV_DPI_Y_1600: &str = "01 00 00 00 20 03 20 03 20 03 40 06 40 06 80 0c \
                                    20 03 06 00 55 00 00 00 ff ff ff ff 00 00 00 00";
+
+    // Built by hand for the tests below, not captured.
+    const RECV_ACTIVE_STAGE_1: &str = "01 00 00 00 00 00 01 02 00 00 00 00 00 00 00 00 \
+                                       00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    const RECV_NONE: &str = "00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                             00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    const RECV_UNKNOWN_STATUS: &str = "07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
+                                       00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+    // The frame the vendor software sends before changing the report rate
+    // (helper 0x01182530 called from 0x01126BF0).
+    const SEND_READ_REPORT_RATE: &str = "ba a5 a4 04 80 08 00 00 00 00 00 00 00 00 00 00 \
+                                         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
 
     fn bytes(hex: &str) -> [u8; REPORT_LEN] {
         let v: Vec<u8> = hex
@@ -677,17 +768,219 @@ mod tests {
         assert!(transport.sent.borrow().is_empty());
     }
 
+    /// A mouse with settings memory: reads are answered from it after one
+    /// busy poll, writes are acknowledged at once, as on the real device.
+    struct FakeMouse {
+        memory: RefCell<Vec<u8>>,
+        answer: RefCell<[u8; REPORT_LEN]>,
+        busy_polls: RefCell<u32>,
+        sent: RefCell<Vec<[u8; REPORT_LEN]>>,
+        /// Indices into `sent` of frames that never reach the mouse.
+        lost: Vec<usize>,
+        /// Acknowledge writes without storing them.
+        ignore_writes: bool,
+    }
+
+    impl FakeMouse {
+        /// Memory as captured: both DPI tables, the active stage and the
+        /// bytes around them.
+        fn captured() -> Self {
+            let mut memory = vec![0u8; 0x1000];
+            memory[0x888..0x8A0].copy_from_slice(&bytes(RECV_DPI_X)[4..28]);
+            memory[0x8C8..0x8E0].copy_from_slice(&bytes(RECV_DPI_Y)[4..28]);
+            Self {
+                memory: RefCell::new(memory),
+                answer: RefCell::new(bytes(RECV_ACK)),
+                busy_polls: RefCell::new(0),
+                sent: RefCell::new(Vec::new()),
+                lost: Vec::new(),
+                ignore_writes: false,
+            }
+        }
+
+        fn block(&self, address: usize, len: usize) -> Vec<u8> {
+            self.memory.borrow()[address..address + len].to_vec()
+        }
+    }
+
+    impl HidTransport for FakeMouse {
+        fn send_output_report(&self, report: &[u8]) -> Result<(), HidError> {
+            let index = self.sent.borrow().len();
+            self.sent.borrow_mut().push(report.try_into().unwrap());
+            if self.lost.contains(&index) {
+                return Ok(());
+            }
+            assert_eq!(report[..2], [REPORT_ID, CONNECTION_DONGLE]);
+            let len = usize::from(report[3]);
+            let address = u32::from_le_bytes(report[4..8].try_into().unwrap()) as usize;
+            let mut answer = [0u8; REPORT_LEN];
+            answer[0] = STATUS_READY;
+            match report[2] {
+                CMD_READ => {
+                    answer[4..4 + len].copy_from_slice(&self.block(address, len));
+                    *self.busy_polls.borrow_mut() = 1;
+                }
+                CMD_WRITE if self.ignore_writes => {}
+                CMD_WRITE => self.memory.borrow_mut()[address..address + len]
+                    .copy_from_slice(&report[8..8 + len]),
+                other => panic!("unexpected command {other:#04x}"),
+            }
+            *self.answer.borrow_mut() = answer;
+            Ok(())
+        }
+
+        fn get_input_report(&self, buf: &mut [u8]) -> Result<(), HidError> {
+            let mut busy = self.busy_polls.borrow_mut();
+            if *busy > 0 {
+                *busy -= 1;
+                buf.copy_from_slice(&bytes(RECV_BUSY));
+            } else {
+                buf.copy_from_slice(&*self.answer.borrow());
+            }
+            Ok(())
+        }
+    }
+
     #[test]
-    fn a_write_that_does_not_stick_is_reported() {
-        // The mouse acknowledges but the tables still hold the old values.
-        let mut script = SET_1600_UNTIL_WRITTEN.to_vec();
-        script.extend([RECV_DPI_X, RECV_DPI_X, RECV_ACTIVE, RECV_ACTIVE, RECV_DPI_Y]);
-        let transport = ScriptedTransport::new(&script);
-        let result = mouse(&transport).set_dpi(1600);
+    fn the_fake_mouse_answers_reads_with_the_captured_reports() {
+        let fake = FakeMouse::captured();
+        let dpi = Vt3ProMax::new(&fake).with_sleep(|_| {}).read_dpi().unwrap();
+        assert_eq!(dpi.x.stages, [800, 800, 800, 800, 1600, 3200, 800]);
+        assert_eq!(dpi.active_stage, 3);
+        assert_eq!(*fake.answer.borrow(), bytes(RECV_DPI_Y));
+    }
+
+    #[test]
+    fn a_lost_table_write_is_repaired_instead_of_leaving_x_and_y_different() {
+        // Sends 0..2 read the tables, 3 writes X, 4 writes Y and is lost.
+        let fake = FakeMouse {
+            lost: vec![4],
+            ..FakeMouse::captured()
+        };
+
+        let dpi = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_dpi(1600)
+            .unwrap();
+
+        assert_eq!(dpi.current(), Some((1600, 1600)));
+        assert_eq!(fake.block(0x888, 16), fake.block(0x8C8, 16));
+        assert_eq!(fake.block(0x888, 16), bytes(SEND_WRITE_DPI_X)[8..24]);
+        let writes = fake
+            .sent
+            .borrow()
+            .iter()
+            .filter(|f| f[2] == CMD_WRITE)
+            .count();
+        assert_eq!(writes, 4);
+    }
+
+    #[test]
+    fn a_write_that_never_sticks_is_reported_after_three_attempts() {
+        let fake = FakeMouse {
+            ignore_writes: true,
+            ..FakeMouse::captured()
+        };
+
+        let result = Vt3ProMax::new(&fake).with_sleep(|_| {}).set_dpi(1600);
+
         assert!(matches!(
             result,
             Err(RapooError::VerifyFailed { expected: 1600, .. })
         ));
+        let writes = fake
+            .sent
+            .borrow()
+            .iter()
+            .filter(|f| f[2] == CMD_WRITE)
+            .count();
+        assert_eq!(writes, 6);
+    }
+
+    #[test]
+    fn a_stage_change_during_the_write_is_not_a_failure() {
+        // The DPI button is pressed while the command runs: the tables were
+        // written correctly, only the active stage differs on read-back.
+        let mut script = SET_1600_UNTIL_WRITTEN.to_vec();
+        script.extend([
+            RECV_DPI_X_1600,
+            RECV_DPI_X_1600,
+            RECV_ACTIVE_STAGE_1,
+            RECV_ACTIVE_STAGE_1,
+            RECV_DPI_Y_1600,
+        ]);
+        let transport = ScriptedTransport::new(&script);
+
+        let dpi = mouse(&transport).set_dpi(1600).unwrap();
+
+        assert_eq!(dpi.active_stage, 0);
+        assert_eq!(dpi.x.stages[3], 1600);
+        assert_eq!(transport.sent.borrow().len(), 8);
+    }
+
+    #[test]
+    fn a_no_answer_status_does_not_make_a_stale_answer_look_fresh() {
+        // The frame is lost. One poll returns status 00, then the old answer
+        // comes back unchanged: it must not be accepted, the frame is resent.
+        let mut script = vec![RECV_ACTIVE, RECV_NONE];
+        script.extend([RECV_ACTIVE; 40]);
+        script.extend([RECV_BUSY, RECV_ACTIVE]);
+        let transport = ScriptedTransport::new(&script);
+
+        let block = mouse(&transport).read_block(ADDR_DPI_ACTIVE, 4).unwrap();
+
+        assert_eq!(block, [0x03, 0x00, 0x01, 0x02]);
+        assert_eq!(transport.sent.borrow().len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_channel_is_busy() {
+        // The answer to an earlier frame arrives first; it must not be taken
+        // for the answer to this one.
+        let transport =
+            ScriptedTransport::new(&[RECV_BUSY, RECV_BUSY, RECV_DPI_X, RECV_BUSY, RECV_ACTIVE]);
+
+        let block = mouse(&transport).read_block(ADDR_DPI_ACTIVE, 4).unwrap();
+
+        assert_eq!(block, [0x03, 0x00, 0x01, 0x02]);
+        assert_eq!(transport.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_status_byte_is_an_error() {
+        let transport = ScriptedTransport::new(&[RECV_UNKNOWN_STATUS]);
+        let result = mouse(&transport).read_block(ADDR_DPI_ACTIVE, 4);
+        assert!(matches!(result, Err(RapooError::Malformed(_))));
+        assert!(transport.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn decodes_the_report_rate_codes_of_the_vendor_software() {
+        let rate = |code| ReportRate {
+            block: [code, 0, 0, 0],
+        };
+        let table = [
+            (0x08, 125),
+            (0x04, 250),
+            (0x02, 500),
+            (0x01, 1000),
+            (0x84, 2000),
+            (0x82, 4000),
+            (0x81, 8000),
+        ];
+        for (code, hz) in table {
+            assert_eq!(rate(code).hz(), Some(hz));
+        }
+        assert_eq!(rate(0x00).hz(), None);
+        assert_eq!(rate(0x10).hz(), None);
+    }
+
+    #[test]
+    fn encodes_the_report_rate_read_frame_found_in_the_vendor_software() {
+        assert_eq!(
+            encode_read(ADDR_REPORT_RATE, REPORT_RATE_LEN),
+            bytes(SEND_READ_REPORT_RATE)
+        );
     }
 
     #[test]
