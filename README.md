@@ -24,13 +24,15 @@ cargo run -p perif-cli -- list
 cargo run -p perif-cli -- mouse dpi get
 cargo run -p perif-cli -- mouse dpi set 1600
 cargo run -p perif-cli -- mouse rate get
+cargo run -p perif-cli -- mouse rate set 1000
 ```
 
 `mouse dpi get` reads the DPI stages of a Rapoo VT3 Pro Max through its 2.4G
 dongle. `mouse dpi set` changes the DPI of the active stage and reads it back;
 it accepts the values the vendor software offers (10 to 10050 in steps of 10,
 then up to 45000 in steps of 50). `mouse rate get` reads the report (polling)
-rate. Close the vendor software first. Set `PERIF_TRACE=1` to see every report
+rate and `mouse rate set` changes it to one of 125, 250, 500, 1000, 2000,
+4000 or 8000 Hz; only 1000 Hz has been written to a real mouse so far. Close the vendor software first. Set `PERIF_TRACE=1` to see every report
 exchanged.
 
 ## Safety

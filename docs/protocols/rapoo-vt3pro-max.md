@@ -304,8 +304,9 @@ Not tested: whether the written value survives a power cycle of the mouse.
 
 ## Report (polling) rate
 
-Status: read implemented (`perif mouse rate get`) and checked on hardware.
-perif does not write the rate.
+Status: read (`perif mouse rate get`) and write (`perif mouse rate set`)
+implemented. On hardware the read was checked at 4000 and 1000 Hz and the
+write at 1000 Hz only.
 
 **[bin]** The rate lives in the 4-byte block at `0x0880` (`b0 b1 b2 b3`):
 
@@ -374,7 +375,33 @@ The saved vendor profile has `"reportDongle": {"index": 2}`,
   on the dongle is unexplained.
 - `b3 = 0xFF`.
 
-The other six rows of the table are still static analysis only.
+### Writing the rate
+
+`perif mouse rate set <hz>` accepts the seven rates of the table and does
+what the vendor setter does: read the block, replace `b0`, write the four
+bytes back. Because answers do not say which block they hold and `b1`..`b3`
+of the write come from the read, perif reads the block twice and writes
+nothing unless both reads agree and `b0` is a known rate code. After the
+write it reads the block back, up to twice, and sends the same frame again
+(three times at most) if the block is not the one written. `b1` is written
+back as read: perif does not touch the "8K state" flag.
+
+**[hw]** Written on 2026-12-10, through the dongle, vendor software closed:
+
+```
+send  ba a5 a5 04 80 08 00 00 01 00 84 ff 00 ...
+recv  01 00 00 00 00 ...                  (acknowledgement, first poll)
+send  ba a5 a4 04 80 08 00 00 00 ...
+recv  02 00 00 00 00 ...                  (busy)
+recv  01 00 00 00 01 00 84 ff 00 ...      (block 01 00 84 ff)
+```
+
+One write frame was sent. A separate `perif mouse rate get` afterwards
+reported 1000 Hz and the DPI tables were unchanged. This confirms that the
+frame is accepted and stored; that the mouse then actually reports at
+1000 Hz was not measured by perif.
+
+The rows for 125, 250, 500, 2000 and 8000 Hz are still static analysis only.
 
 ## Status report `0xBB`
 

@@ -40,7 +40,7 @@ const DPI_TABLE_LEN: u8 = 0x18;
 const DPI_ACTIVE_LEN: u8 = 4;
 const ADDR_REPORT_RATE: u32 = 0x0880;
 const REPORT_RATE_LEN: u8 = 4;
-/// How many times `set_dpi` writes the tables before giving up.
+/// How many times a setter writes its blocks before giving up.
 const WRITE_ATTEMPTS: u32 = 3;
 /// Length of the DPI table the vendor software writes back.
 const DPI_TABLE_WRITE_LEN: usize = 0x10;
@@ -63,6 +63,16 @@ pub enum RapooError {
         expected: u16,
         read_back: DpiSettings,
     },
+    /// The rate is not one the vendor software offers for this mouse.
+    InvalidReportRate(u16),
+    /// The rate block read back after a write is not the one written.
+    RateVerifyFailed {
+        expected: ReportRate,
+        read_back: ReportRate,
+    },
+    /// A write frame was sent, and then this error stopped the read-back.
+    /// The setting may or may not have changed.
+    Unverified(Box<RapooError>),
 }
 
 impl fmt::Display for RapooError {
@@ -88,6 +98,24 @@ impl fmt::Display for RapooError {
                 read_back.x.stages,
                 read_back.y.stages,
                 u16::from(read_back.active_stage) + 1
+            ),
+            RapooError::InvalidReportRate(hz) => write!(
+                f,
+                "{hz} Hz is not a report rate the vendor software offers \
+                 (125, 250, 500, 1000, 2000, 4000 or 8000)"
+            ),
+            RapooError::RateVerifyFailed {
+                expected,
+                read_back,
+            } => write!(
+                f,
+                "wrote report rate block {:02x?} but the mouse reports {:02x?}",
+                expected.block, read_back.block
+            ),
+            RapooError::Unverified(cause) => write!(
+                f,
+                "the setting was written but could not be read back, so it may \
+                 or may not have changed; read it again to check ({cause})"
             ),
         }
     }
@@ -248,6 +276,25 @@ pub struct ReportRate {
     pub block: [u8; REPORT_RATE_LEN as usize],
 }
 
+/// Rate codes of the vendor software's setter, as `(Hz, code)`.
+const REPORT_RATE_CODES: [(u16, u8); 7] = [
+    (125, 0x08),
+    (250, 0x04),
+    (500, 0x02),
+    (1000, 0x01),
+    (2000, 0x84),
+    (4000, 0x82),
+    (8000, 0x81),
+];
+
+/// The code the vendor software writes for a rate it offers.
+pub fn report_rate_code(hz: u16) -> Option<u8> {
+    REPORT_RATE_CODES
+        .iter()
+        .find(|(rate, _)| *rate == hz)
+        .map(|(_, code)| *code)
+}
+
 impl ReportRate {
     /// The rate code. Through the dongle it is byte 0 of the block.
     pub fn code(&self) -> u8 {
@@ -256,16 +303,10 @@ impl ReportRate {
 
     /// The rate in Hz, for the codes the vendor software knows.
     pub fn hz(&self) -> Option<u16> {
-        Some(match self.code() {
-            0x08 => 125,
-            0x04 => 250,
-            0x02 => 500,
-            0x01 => 1000,
-            0x84 => 2000,
-            0x82 => 4000,
-            0x81 => 8000,
-            _ => return None,
-        })
+        REPORT_RATE_CODES
+            .iter()
+            .find(|(_, code)| *code == self.code())
+            .map(|(rate, _)| *rate)
     }
 }
 
@@ -346,6 +387,55 @@ impl<'a> Vt3ProMax<'a> {
         })
     }
 
+    /// Sets the report (polling) rate and reads it back.
+    ///
+    /// As the vendor software does: the block is read, only the rate code
+    /// (byte 0) is replaced, and the four bytes are written back. The other
+    /// three bytes go back exactly as they were read.
+    ///
+    /// The write frame is sent again, up to three times in all, if the block
+    /// read back is not the one written. The vendor software also sends a
+    /// write frame again when it sees no acknowledgement.
+    ///
+    /// Answers do not say which block they hold, and three of the four bytes
+    /// written come from the read. So the block is read twice and must be the
+    /// same both times and hold a known rate code, or nothing is written.
+    pub fn set_report_rate(&self, hz: u16) -> Result<ReportRate, RapooError> {
+        let code = report_rate_code(hz).ok_or(RapooError::InvalidReportRate(hz))?;
+        let current = self.read_report_rate()?;
+        if self.read_report_rate()? != current {
+            return Err(RapooError::Malformed(
+                "two reads of the report rate block differ",
+            ));
+        }
+        if current.hz().is_none() {
+            return Err(RapooError::Malformed(
+                "the report rate block does not hold a known rate code",
+            ));
+        }
+        let mut wanted = current;
+        wanted.block[0] = code;
+
+        let unverified = |e| RapooError::Unverified(Box::new(e));
+        let mut read_back = wanted;
+        for _ in 0..WRITE_ATTEMPTS {
+            self.write_block(ADDR_REPORT_RATE, &wanted.block)
+                .map_err(unverified)?;
+            // Read back twice before writing again: a late acknowledgement of
+            // the write can be taken for the first answer.
+            for _ in 0..2 {
+                read_back = self.read_report_rate().map_err(unverified)?;
+                if read_back == wanted {
+                    return Ok(read_back);
+                }
+            }
+        }
+        Err(RapooError::RateVerifyFailed {
+            expected: wanted,
+            read_back,
+        })
+    }
+
     /// Sets the DPI of the active stage on both axes and reads it back.
     ///
     /// Only the active stage's value changes: the tables are read, that one
@@ -400,6 +490,7 @@ impl<'a> Vt3ProMax<'a> {
         (self.sleep)(self.pacing.gap);
         self.emit("send", &frame);
         self.transport.send_output_report(&frame)?;
+        // From here on the frame may have reached the mouse.
         for _ in 0..self.pacing.polls_per_send {
             (self.sleep)(self.pacing.poll);
             let (report, status) = self.poll()?;
@@ -541,6 +632,11 @@ mod tests {
     // Captured from the mouse on 2026-12-10, vendor profile set to 4000 Hz.
     const RECV_REPORT_RATE: &str = "01 00 00 00 82 00 84 ff 00 00 00 00 00 00 00 00 \
                                     00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
+
+    // What the vendor software's setter (0x01126BF0) builds for 1000 Hz from
+    // the block above: only byte 0 replaced.
+    const SEND_WRITE_REPORT_RATE_1000: &str = "ba a5 a5 04 80 08 00 00 01 00 84 ff 00 00 00 00 \
+                                               00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00";
 
     fn bytes(hex: &str) -> [u8; REPORT_LEN] {
         let v: Vec<u8> = hex
@@ -792,6 +888,7 @@ mod tests {
             let mut memory = vec![0u8; 0x1000];
             memory[0x888..0x8A0].copy_from_slice(&bytes(RECV_DPI_X)[4..28]);
             memory[0x8C8..0x8E0].copy_from_slice(&bytes(RECV_DPI_Y)[4..28]);
+            memory[0x880..0x884].copy_from_slice(&bytes(RECV_REPORT_RATE)[4..8]);
             Self {
                 memory: RefCell::new(memory),
                 answer: RefCell::new(bytes(RECV_ACK)),
@@ -996,6 +1093,175 @@ mod tests {
         assert_eq!(rate.code(), 0x82);
         assert_eq!(rate.hz(), Some(4000));
         assert_eq!(*transport.sent.borrow(), vec![bytes(SEND_READ_REPORT_RATE)]);
+    }
+
+    #[test]
+    fn every_offered_rate_has_a_code_that_decodes_back_to_it() {
+        for hz in [125, 250, 500, 1000, 2000, 4000, 8000] {
+            let code = report_rate_code(hz).unwrap();
+            let rate = ReportRate {
+                block: [code, 0, 0, 0],
+            };
+            assert_eq!(rate.hz(), Some(hz));
+        }
+        assert_eq!(report_rate_code(0), None);
+        assert_eq!(report_rate_code(1001), None);
+        assert_eq!(report_rate_code(16000), None);
+    }
+
+    fn writes(fake: &FakeMouse) -> Vec<[u8; REPORT_LEN]> {
+        fake.sent
+            .borrow()
+            .iter()
+            .filter(|f| f[2] == CMD_WRITE)
+            .copied()
+            .collect()
+    }
+
+    #[test]
+    fn sets_the_report_rate_by_replacing_only_the_rate_code() {
+        let fake = FakeMouse::captured();
+
+        let rate = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_report_rate(1000)
+            .unwrap();
+
+        assert_eq!(rate.block, [0x01, 0x00, 0x84, 0xff]);
+        assert_eq!(fake.block(0x880, 4), [0x01, 0x00, 0x84, 0xff]);
+        assert_eq!(writes(&fake), vec![bytes(SEND_WRITE_REPORT_RATE_1000)]);
+        // Two reads, write, read back: nothing else is sent.
+        assert_eq!(
+            *fake.sent.borrow(),
+            vec![
+                bytes(SEND_READ_REPORT_RATE),
+                bytes(SEND_READ_REPORT_RATE),
+                bytes(SEND_WRITE_REPORT_RATE_1000),
+                bytes(SEND_READ_REPORT_RATE),
+            ]
+        );
+        // The DPI tables next to the block are untouched.
+        assert_eq!(fake.block(0x888, 24), bytes(RECV_DPI_X)[4..28]);
+    }
+
+    #[test]
+    fn an_invalid_report_rate_sends_nothing() {
+        let fake = FakeMouse::captured();
+        let result = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_report_rate(3000);
+        assert!(matches!(result, Err(RapooError::InvalidReportRate(3000))));
+        assert!(fake.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_lost_report_rate_write_is_sent_again() {
+        // Sends 0 and 1 read the block, send 2 writes it and is lost.
+        let fake = FakeMouse {
+            lost: vec![2],
+            ..FakeMouse::captured()
+        };
+
+        let rate = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_report_rate(1000)
+            .unwrap();
+
+        assert_eq!(rate.hz(), Some(1000));
+        assert_eq!(writes(&fake), vec![bytes(SEND_WRITE_REPORT_RATE_1000); 2]);
+    }
+
+    #[test]
+    fn a_report_rate_that_never_sticks_is_reported_after_three_attempts() {
+        let fake = FakeMouse {
+            ignore_writes: true,
+            ..FakeMouse::captured()
+        };
+
+        let result = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_report_rate(1000);
+
+        match result {
+            Err(RapooError::RateVerifyFailed {
+                expected,
+                read_back,
+            }) => {
+                assert_eq!(expected.block, [0x01, 0x00, 0x84, 0xff]);
+                assert_eq!(read_back.block, [0x82, 0x00, 0x84, 0xff]);
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        assert_eq!(writes(&fake).len(), 3);
+    }
+
+    #[test]
+    fn a_failed_read_of_the_report_rate_writes_nothing() {
+        // As in the vendor setter: no block read, no write. The held report
+        // never changes, so the read is sent eight times and given up.
+        let transport = ScriptedTransport::new(&[RECV_REPORT_RATE]);
+        let result = mouse(&transport).set_report_rate(1000);
+        assert!(matches!(result, Err(RapooError::NoAnswer)));
+        assert_eq!(
+            *transport.sent.borrow(),
+            vec![bytes(SEND_READ_REPORT_RATE); 8]
+        );
+    }
+
+    #[test]
+    fn a_block_without_a_known_rate_code_is_not_written_back() {
+        // What a DPI table answer taken for the rate block would look like.
+        let fake = FakeMouse::captured();
+        fake.memory.borrow_mut()[0x880..0x884].copy_from_slice(&[0x20, 0x03, 0x20, 0x03]);
+        let result = Vt3ProMax::new(&fake)
+            .with_sleep(|_| {})
+            .set_report_rate(1000);
+        assert!(matches!(result, Err(RapooError::Malformed(_))));
+        assert!(writes(&fake).is_empty());
+    }
+
+    #[test]
+    fn two_different_reads_of_the_rate_block_write_nothing() {
+        // First read answered with the block, second with something else.
+        let transport = ScriptedTransport::new(&[
+            RECV_ACTIVE,
+            RECV_BUSY,
+            RECV_REPORT_RATE,
+            RECV_REPORT_RATE,
+            RECV_BUSY,
+            RECV_ACTIVE,
+        ]);
+        let result = mouse(&transport).set_report_rate(1000);
+        assert!(matches!(result, Err(RapooError::Malformed(_))));
+        assert_eq!(
+            *transport.sent.borrow(),
+            vec![bytes(SEND_READ_REPORT_RATE); 2]
+        );
+    }
+
+    #[test]
+    fn an_error_after_the_write_says_the_rate_may_have_changed() {
+        // Two reads, then the write is acknowledged, then the mouse holds
+        // that acknowledgement forever: the read-back never gets an answer.
+        let transport = ScriptedTransport::new(&[
+            RECV_ACTIVE,
+            RECV_BUSY,
+            RECV_REPORT_RATE,
+            RECV_REPORT_RATE,
+            RECV_BUSY,
+            RECV_REPORT_RATE,
+            RECV_ACK,
+        ]);
+        let result = mouse(&transport).set_report_rate(1000);
+        match result {
+            Err(RapooError::Unverified(cause)) => {
+                assert!(matches!(*cause, RapooError::NoAnswer));
+            }
+            other => panic!("unexpected result {other:?}"),
+        }
+        let sent = transport.sent.borrow();
+        let written: Vec<_> = sent.iter().filter(|f| f[2] == CMD_WRITE).collect();
+        assert_eq!(written, vec![&bytes(SEND_WRITE_REPORT_RATE_1000)]);
     }
 
     #[test]

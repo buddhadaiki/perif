@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use perif_core::devices::{self, identify};
 use perif_core::hid::{HidApiEnumerator, HidEnumerator, HidInterface};
-use perif_core::rapoo_vt3pro_max::{self, DpiSettings, Vt3ProMax};
+use perif_core::rapoo_vt3pro_max::{self, DpiSettings, ReportRate, Vt3ProMax};
 
 const USAGE: &str = "\
 Usage:
@@ -15,6 +15,9 @@ Usage:
                       Show the report (polling) rate of the Rapoo VT3 Pro Max
   perif mouse dpi set <dpi>
                       Set the DPI of the active stage of the Rapoo VT3 Pro Max
+  perif mouse rate set <hz>
+                      Set the report rate of the Rapoo VT3 Pro Max
+                      (125, 250, 500, 1000, 2000, 4000 or 8000)
 
 Set PERIF_TRACE=1 to print every report exchanged with a device.
 ";
@@ -31,15 +34,16 @@ fn main() -> ExitCode {
             Ok(())
         }),
         ["mouse", "rate", "get"] => with_mouse(|mouse| {
-            let rate = mouse.read_report_rate()?;
-            let block: Vec<String> = rate.block.iter().map(|b| format!("{b:02x}")).collect();
-            match rate.hz() {
-                Some(hz) => println!("Report rate: {hz} Hz"),
-                None => println!("Report rate: unknown (code {:#04x})", rate.code()),
-            }
-            println!("  block 0x0880: {}", block.join(" "));
+            print_rate(&mouse.read_report_rate()?);
             Ok(())
         }),
+        ["mouse", "rate", "set", value] => match value.parse::<u16>() {
+            Ok(hz) => with_mouse(|mouse| {
+                print_rate(&mouse.set_report_rate(hz)?);
+                Ok(())
+            }),
+            Err(_) => Err(format!("`{value}` is not a report rate").into()),
+        },
         ["mouse", "dpi", "set", value] => match value.parse::<u16>() {
             Ok(dpi) => with_mouse(|mouse| {
                 print_dpi(&mouse.set_dpi(dpi)?);
@@ -149,6 +153,15 @@ fn with_mouse(
         mouse = mouse.with_trace(&trace);
     }
     run(&mouse)
+}
+
+fn print_rate(rate: &ReportRate) {
+    let block: Vec<String> = rate.block.iter().map(|b| format!("{b:02x}")).collect();
+    match rate.hz() {
+        Some(hz) => println!("Report rate: {hz} Hz"),
+        None => println!("Report rate: unknown (code {:#04x})", rate.code()),
+    }
+    println!("  block 0x0880: {}", block.join(" "));
 }
 
 fn print_dpi(dpi: &DpiSettings) {
