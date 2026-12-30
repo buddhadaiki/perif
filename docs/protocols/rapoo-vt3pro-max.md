@@ -398,8 +398,9 @@ recv  01 00 00 00 01 00 84 ff 00 ...      (block 01 00 84 ff)
 
 One write frame was sent. A separate `perif mouse rate get` afterwards
 reported 1000 Hz and the DPI tables were unchanged. This confirms that the
-frame is accepted and stored; that the mouse then actually reports at
-1000 Hz was not measured by perif.
+frame is accepted and stored. The vendor software, opened afterwards, showed
+1000 Hz (reported by the user). That the mouse then actually reports at
+1000 Hz was not measured.
 
 The rows for 125, 250, 500, 2000 and 8000 Hz are still static analysis only.
 
