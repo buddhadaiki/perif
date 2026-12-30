@@ -32,7 +32,7 @@ dongle. `mouse dpi set` changes the DPI of the active stage and reads it back;
 it accepts the values the vendor software offers (10 to 10050 in steps of 10,
 then up to 45000 in steps of 50). `mouse rate get` reads the report (polling)
 rate and `mouse rate set` changes it to one of 125, 250, 500, 1000, 2000,
-4000 or 8000 Hz; only 1000 Hz has been written to a real mouse so far. Close the vendor software first. Set `PERIF_TRACE=1` to see every report
+4000 or 8000 Hz; only 1000 and 4000 Hz have been written to a real mouse so far. Close the vendor software first. Set `PERIF_TRACE=1` to see every report
 exchanged.
 
 ## Safety

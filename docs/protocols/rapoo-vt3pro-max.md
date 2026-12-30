@@ -305,8 +305,8 @@ Not tested: whether the written value survives a power cycle of the mouse.
 ## Report (polling) rate
 
 Status: read (`perif mouse rate get`) and write (`perif mouse rate set`)
-implemented. On hardware the read was checked at 4000 and 1000 Hz and the
-write at 1000 Hz only.
+implemented. On hardware the read and the write were checked at 1000 and
+4000 Hz only.
 
 **[bin]** The rate lives in the 4-byte block at `0x0880` (`b0 b1 b2 b3`):
 
@@ -401,6 +401,11 @@ reported 1000 Hz and the DPI tables were unchanged. This confirms that the
 frame is accepted and stored. The vendor software, opened afterwards, showed
 1000 Hz (reported by the user). That the mouse then actually reports at
 1000 Hz was not measured.
+
+**[hw]** On 2026-12-29 the rate was written back to 4000 Hz the same way:
+one frame, `ba a5 a5 04 80 08 00 00 82 00 84 ff 00 ...`, acknowledged at the
+first poll, and the block read back as `82 00 84 ff`, the value first read
+from the mouse.
 
 The rows for 125, 250, 500, 2000 and 8000 Hz are still static analysis only.
 
